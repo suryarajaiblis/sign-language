@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bahasa Isyarat — Sign Language</title>
+
+  <!-- MediaPipe Hands CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #000;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      min-height: 100vh;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    /* ===== Kamera Fullscreen (pure) ===== */
+    #webcam { display: none; }
+
+    #output_canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      object-fit: cover;
+      z-index: 1;
+    }
+
+    /* ===== Gelembung Ucapan (Tengah Atas) ===== */
+    .speech-bubble {
+      position: fixed;
+      top: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 20;
+      background: rgba(0, 0, 0, 0.6);
+      border-radius: 40px;
+      padding: 14px 36px;
+      text-align: center;
+      backdrop-filter: blur(8px);
+      opacity: 0;
+      transition: opacity 0.2s ease;
+      pointer-events: none;
+      min-width: 240px;
+    }
+    .speech-bubble.show { opacity: 1; }
+    .speech-bubble .bubble-icon { font-size: 26px; line-height: 1; }
+    .speech-bubble .bubble-text {
+      font-size: 30px;
+      font-weight: 800;
+      color: #ffffff;
+      margin-top: 2px;
+    }
+    .speech-bubble .bubble-sub { font-size: 12px; color: #cbd5e1; margin-top: 2px; }
+
+    /* ===== Watermark "surya" (pojok kanan atas) ===== */
+    .watermark {
+      position: fixed;
+      top: 16px;
+      right: 20px;
+      z-index: 20;
+      font-size: 18px;
+      font-weight: 800;
+      letter-spacing: 1px;
+      color: rgba(255, 255, 255, 0.85);
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+      pointer-events: none;
+      text-transform: lowercase;
+    }
+
+    /* ===== Tombol Suara (di bawah watermark) ===== */
+    .sound-btn {
+      position: fixed;
+      top: 52px;
+      right: 16px;
+      z-index: 20;
+      background: rgba(0, 0, 0, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      color: #f8fafc;
+      padding: 8px 14px;
+      border-radius: 30px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      backdrop-filter: blur(6px);
+    }
+    .sound-btn:hover { background: rgba(255,255,255,0.15); }
+    .sound-btn.off { border-color: #ef4444; color: #ef4444; }
+  </style>
+</head>
+<body>
+
+  <video id="webcam" playsinline></video>
+  <canvas id="output_canvas"></canvas>
+
+  <!-- Gelembung Ucapan -->
+  <div class="speech-bubble" id="bubble">
+    <div class="bubble-icon" id="bubble-icon">👋</div>
+    <div class="bubble-text" id="bubble-text">—</div>
+    <div class="bubble-sub" id="bubble-sub">Gaya tangan Anda...</div>
+  </div>
+
+<!-- Watermark -->
+  <div class="watermark">surya</div>
+
+  <!-- Tombol Suara -->
+  <button class="sound-btn" id="sound-btn" onclick="toggleSound()">🔊 ON</button>
+
+  <script>
+    const videoElement = document.getElementById('webcam');
+    const canvasElement = document.getElementById('output_canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const bubble = document.getElementById('bubble');
+    const bubbleIcon = document.getElementById('bubble-icon');
+    const bubbleText = document.getElementById('bubble-text');
+    const bubbleSub = document.getElementById('bubble-sub');
+
+    // ===== Kamus Isyarat (baru) =====
+    // fingers order: [ibu, telunjuk, tengah, manis, kelingking]
+    const GESTURES = [
+      { id: 'open',  icon: '🤚', text: 'Perkenalkan', desc: 'Telapak tangan terbuka' },
+      { id: 'point', icon: '☝️', text: 'Nama aku', desc: 'Telunjuk menunjuk' },
+      { id: 'peace', icon: '✌️', text: 'Surya', desc: 'Dua jari (V)' },
+      { id: 'fist',  icon: '✊', text: 'Terimakasih', desc: 'Tangan mengepal' }
+    ];
+
+    // ===== Ujung jari & koneksi =====
+    const FINGERTIPS = [4, 8, 12, 16, 20];
+    const HAND_CONNECTIONS = [
+      [0, 1], [1, 2], [2, 3], [3, 4],
+      [0, 5], [5, 6], [6, 7], [7, 8],
+      [5, 9], [9, 10], [10, 11], [11, 12],
+      [9, 13], [13, 14], [14, 15], [15, 16],
+      [13, 17], [17, 18], [18, 19], [19, 20],
+      [0, 17]
+    ];
+
+    // ===== Suara =====
+    let soundOn = true;
+    function toggleSound() {
+      soundOn = !soundOn;
+      const btn = document.getElementById('sound-btn');
+      btn.textContent = soundOn ? '🔊 ON' : '🔇 OFF';
+      btn.classList.toggle('off', !soundOn);
+    }
+
+    let voice = null;
+    function pickVoice() {
+      const v = window.speechSynthesis.getVoices();
+      return v.find(x => x.lang === 'id-ID' && /google/i.test(x.name))
+          || v.find(x => x.lang === 'id-ID')
+          || v.find(x => x.lang.startsWith('id'))
+          || null;
+    }
+    function refreshVoice() { voice = pickVoice(); }
+    if (window.speechSynthesis) {
+      refreshVoice();
+      window.speechSynthesis.onvoiceschanged = refreshVoice;
+    }
+
+    function speak(text) {
+      if (!soundOn || !text) return;
+      try {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = 'id-ID';
+        if (voice) u.voice = voice;
+        u.rate = 1.12;
+        u.pitch = 1.0;
+        window.speechSynthesis.speak(u);
+      } catch (e) { console.warn(e); }
+    }
+
+    // ===== MediaPipe =====
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+    hands.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.6
+    });
+    hands.onResults(onResults);
+
+    let canvasW = 0, canvasH = 0;
+    function ensureCanvasSize() {
+      const cw = canvasElement.clientWidth;
+      const ch = canvasElement.clientHeight;
+      if (cw !== canvasW || ch !== canvasH) {
+        canvasW = cw; canvasH = ch;
+        canvasElement.width = cw; canvasElement.height = ch;
+      }
+    }
+
+    // ===== Deteksi jari =====
+    const THRESH = 0.045;
+    function isFingerUp(lm, tip, pip) {
+      return lm[tip].y < lm[pip].y - THRESH;
+    }
+    function isThumbOut(lm) {
+      return Math.abs(lm[4].x - lm[2].x) > 0.045;
+    }
+
+    function recognizeGesture(lm) {
+      const f = [
+        isThumbOut(lm),
+        isFingerUp(lm, 8, 6),
+        isFingerUp(lm, 12, 10),
+        isFingerUp(lm, 16, 14),
+        isFingerUp(lm, 20, 18)
+      ];
+
+      // Telapak terbuka (semua jari tegak) -> "Perkenalkan"
+      if (f.every(x => x)) return 'open';
+      // Kepalan (semua bengkok) -> "Terimakasih"
+      if (f.every(x => !x)) return 'fist';
+      // Dua jari (telunjuk + tengah) -> "Surya"
+      if (f[1] && f[2] && !f[3] && !f[4]) return 'peace';
+      // Telunjuk saja -> "Nama aku"
+      if (!f[0] && f[1] && !f[2] && !f[3] && !f[4]) return 'point';
+
+      return null;
+    }
+
+    // ===== State isyarat =====
+    let currentGesture = null;
+    let holdStart = 0;
+    const HOLD_MS = 450;
+    const COOLDOWN_MS = 1200;
+    let cooldownUntil = 0;
+    let lastSpoken = '';
+    let bubbleTimer = null;
+
+    function showGesture(g) {
+      bubbleIcon.textContent = g.icon;
+      bubbleText.textContent = g.text;
+      bubbleSub.textContent = g.desc;
+      bubble.classList.add('show');
+
+      clearTimeout(bubbleTimer);
+      bubbleTimer = setTimeout(() => {
+        bubble.classList.remove('show');
+      }, 2200);
+    }
+
+    // ===== Render =====
+    function onResults(results) {
+      try {
+        ensureCanvasSize();
+        const width = canvasW, height = canvasH;
+        if (!width || !height) return;
+
+        canvasCtx.save();
+        canvasCtx.clearRect(0, 0, width, height);
+        canvasCtx.translate(width, 0);
+        canvasCtx.scale(-1, 1);
+        canvasCtx.drawImage(results.image, 0, 0, width, height);
+        canvasCtx.restore();
+
+        let detected = null;
+
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+          // Cek isyarat statis
+          for (const lm of results.multiHandLandmarks) {
+            const id = recognizeGesture(lm);
+            if (id) { detected = GESTURES.find(g => g.id === id); break; }
+          }
+
+          // Gambar skeleton di atas
+          for (const lm of results.multiHandLandmarks) {
+            const pts = lm.map(p => ({ x: (1 - p.x) * width, y: p.y * height }));
+            drawHand(pts);
+          }
+
+          // Proses isyarat
+          if (detected) {
+            if (currentGesture !== detected.id) {
+              currentGesture = detected.id;
+              holdStart = performance.now();
+            }
+            const now = performance.now();
+            if ((now - holdStart) >= HOLD_MS && now >= cooldownUntil) {
+              showGesture(detected);
+              if (detected.text !== lastSpoken) {
+                speak(detected.text);
+                lastSpoken = detected.text;
+              }
+              cooldownUntil = now + COOLDOWN_MS;
+            }
+          } else {
+            currentGesture = null;
+          }
+        } else {
+          currentGesture = null;
+        }
+
+        canvasCtx.restore();
+      } catch (e) { console.warn(e); }
+    }
+
+    // ===== Gambar tangan: garis putih tipis + ujung jari merah kecil =====
+    function drawHand(pts) {
+      canvasCtx.lineWidth = 2;
+      canvasCtx.strokeStyle = 'rgba(255,255,255,0.85)';
+      canvasCtx.lineCap = 'round';
+      canvasCtx.lineJoin = 'round';
+      canvasCtx.shadowBlur = 0;
+      for (const [i, j] of HAND_CONNECTIONS) {
+        canvasCtx.beginPath();
+        canvasCtx.moveTo(pts[i].x, pts[i].y);
+        canvasCtx.lineTo(pts[j].x, pts[j].y);
+        canvasCtx.stroke();
+      }
+
+      // Sendi internal kecil
+      for (let i = 0; i < pts.length; i++) {
+        if (FINGERTIPS.includes(i)) continue;
+        canvasCtx.beginPath();
+        canvasCtx.arc(pts[i].x, pts[i].y, 2.5, 0, Math.PI * 2);
+        canvasCtx.fillStyle = 'rgba(226,232,240,0.7)';
+        canvasCtx.fill();
+      }
+
+      // Ujung jari: merah, kecil
+      for (const idx of FINGERTIPS) {
+        const p = pts[idx];
+        canvasCtx.beginPath();
+        canvasCtx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+        canvasCtx.fillStyle = 'rgba(248,113,113,0.30)';
+        canvasCtx.fill();
+
+        canvasCtx.beginPath();
+        canvasCtx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+        canvasCtx.fillStyle = '#ef4444';
+        canvasCtx.strokeStyle = 'rgba(255,255,255,0.9)';
+        canvasCtx.lineWidth = 1.5;
+        canvasCtx.fill();
+        canvasCtx.stroke();
+      }
+    }
+
+    // ===== Mulai kamera =====
+    const camera = new Camera(videoElement, {
+      onFrame: async () => { await hands.send({ image: videoElement }); },
+      width: 1280,
+      height: 720
+    });
+    camera.start();
+  </script>
+</body>
+</html>
